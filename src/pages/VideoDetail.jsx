@@ -69,7 +69,7 @@ export default function VideoDetail() {
   const [muted, setMuted] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [loopMode, setLoopMode] = useState('off')
-  const [isLooping, setIsLooping] = useState(false)
+  const isLooping = loopMode === 'sentence'
   const [showSpeedPicker, setShowSpeedPicker] = useState(false)
   const [showLoopPicker, setShowLoopPicker] = useState(false)
 
@@ -367,17 +367,25 @@ export default function VideoDetail() {
   }, [activeSubIndex, mobileTab, playing])
 
   // ── Loop ──
-  // loop 边界由当前句 + loopMode 派生，避免在 effect 中 setState
-  const loopSub = loopMode !== 'off' && activeSubIndex >= 0 ? video?.subtitles?.[activeSubIndex] : null
-  const loopStart = loopSub ? loopSub.startTime : null
-  const loopEnd = loopSub ? loopSub.endTime : null
+  const changeLoopMode = (mode) => {
+    singleSentenceLockRef.current = null
+    setLoopMode(mode)
+    setShowLoopPicker(false)
+  }
 
   // ── Video controls ──
   const handleTimeUpdate = () => {
-    const vid = videoRef.current; if (!vid) return; const t = vid.currentTime; setCurrentTime(t)
+    const vid = videoRef.current; if (!vid) return; if (vid.ended) return // handleVideoEnded handles the final sentence and full replay
+    const t = vid.currentTime; setCurrentTime(t)
     if (t > 5) recordView() // 观看超过 5s 也计入历史（未捕获 play 事件的情况，如拖动进度条）
-    if (isLooping && currentSub && t >= currentSub.endTime) { vid.currentTime = currentSub.startTime; setCurrentTime(currentSub.startTime) }
-    if (loopMode === 'sentence' && loopEnd && t >= loopEnd) vid.currentTime = loopStart || 0
+    const lockedIndex = singleSentenceLockRef.current
+    const lockedSub = video?.subtitles?.[lockedIndex]
+    if (lockedSub && t >= lockedSub.endTime) {
+      vid.pause()
+    } else if (isLooping && currentSub && t >= currentSub.endTime) {
+      vid.currentTime = currentSub.startTime
+      setCurrentTime(currentSub.startTime)
+    }
     // Throttled progress report (every 5s, skip guests)
     if (!isGuest && t > 0 && t - lastProgressReportRef.current >= 5) {
       lastProgressReportRef.current = t
@@ -408,9 +416,14 @@ export default function VideoDetail() {
       sessionStorage.removeItem(`shadow_voice_resume_${id}`)
     }
   }
-  const togglePlay = useCallback(() => { const vid = videoRef.current; if (!vid) return; singleSentenceLockRef.current = null; vid.paused ? vid.play() : vid.pause() })
-  const handleSeekChange = (e) => { const t = parseFloat(e.target.value); const vid = videoRef.current; if (vid) { singleSentenceLockRef.current = null; vid.currentTime = t; setCurrentTime(t) } }
-  const jumpToSubtitle = (st) => { const vid = videoRef.current; if (vid) { singleSentenceLockRef.current = null; vid.currentTime = st; vid.play(); setPlaying(true) } }
+  const togglePlay = useCallback(() => { const vid = videoRef.current; if (!vid) return; singleSentenceLockRef.current = null; vid.paused ? vid.play() : vid.pause() }, [])
+  const selectSeekTarget = (time) => {
+    singleSentenceLockRef.current = null
+    setActiveSubIndex(findActiveSubtitleIndex(video.subtitles, time))
+    setCurrentTime(time)
+  }
+  const handleSeekChange = (e) => { const t = parseFloat(e.target.value); const vid = videoRef.current; if (vid) { selectSeekTarget(t); vid.currentTime = t } }
+  const jumpToSubtitle = (st) => { const vid = videoRef.current; if (vid) { selectSeekTarget(st); vid.currentTime = st; vid.play(); setPlaying(true) } }
   // Navigate to sentence by index — sets video time + activeSubIndex directly (avoids floating-point matching)
   const navigateToSubtitle = (idx) => {
     if (!video?.subtitles || idx < 0 || idx >= video.subtitles.length) return
@@ -480,7 +493,14 @@ export default function VideoDetail() {
   const handleVideoEnded = () => {
     setPlaying(false)
     const vid = videoRef.current
-    if (loopMode === 'all' && vid) { vid.play(); return }
+    if (vid && (loopMode === 'all' || (isLooping && currentSub))) {
+      const start = isLooping ? currentSub.startTime : 0
+      vid.currentTime = start
+      setCurrentTime(start)
+      lastProgressReportRef.current = start
+      vid.play().catch(() => {})
+      return
+    }
     // 播放完不再自动切下一个视频：回到本视频第 1 句并停下
     navigateToSubtitle(0)
   }
@@ -678,35 +698,17 @@ export default function VideoDetail() {
   }
 
   // ── 原声播放（跟读栏"播放原音"：定位视频到当前句起止时间，播视频原声）──
-  const stopAtEndRef = useRef(null)
   const playOriginalSentence = () => {
     const vid = videoRef.current
     if (!vid || !currentSub) return
-    // 清理上一次的句末自动暂停监听
-    if (stopAtEndRef.current) {
-      vid.removeEventListener('timeupdate', stopAtEndRef.current)
-      stopAtEndRef.current = null
-    }
     const { startTime, endTime } = currentSub
     // 单句播放：锁定当前句，防止播放到句末边界时被"跟随播放时间同步高亮句"推进到下一句。
     // 循环模式不锁定（循环逻辑自行保持当前句），同时清掉可能残留的锁定。
-    singleSentenceLockRef.current = !isLooping && endTime != null ? activeSubIndex : null
+    singleSentenceLockRef.current = loopMode === 'off' && endTime != null ? activeSubIndex : null
     vid.currentTime = startTime
     setCurrentTime(startTime)
     vid.play().catch(() => {})
     setPlaying(true)
-    // 已开启单句循环时交给循环逻辑；否则句末自动暂停（视频 pause 事件会同步 setPlaying(false)）
-    if (!isLooping && endTime != null) {
-      const onTime = () => {
-        if (vid.currentTime >= endTime) {
-          vid.removeEventListener('timeupdate', onTime)
-          stopAtEndRef.current = null
-          vid.pause()
-        }
-      }
-      stopAtEndRef.current = onTime
-      vid.addEventListener('timeupdate', onTime)
-    }
   }
 
   // ── Subtitle mode ──
@@ -1152,7 +1154,7 @@ export default function VideoDetail() {
                 <div className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 bg-white rounded-xl shadow-xl border border-slate-200 py-2 z-40 min-w-[80px]"
                   onClick={e => e.stopPropagation()}>
                   {[{ mode: 'off', label: '关闭' }, { mode: 'sentence', label: '单句循环' }, { mode: 'all', label: '全片循环' }].map(item => (
-                    <button key={item.mode} onClick={() => { setLoopMode(item.mode); setIsLooping(item.mode !== 'off'); setShowLoopPicker(false) }}
+                    <button key={item.mode} onClick={() => changeLoopMode(item.mode)}
                       className={`block w-full px-4 py-1.5 text-sm text-center ${loopMode === item.mode ? 'text-indigo-600 font-medium' : 'text-slate-700'} hover:bg-slate-50 cursor-pointer`}>
                       {item.label}
                     </button>
@@ -1333,7 +1335,7 @@ export default function VideoDetail() {
                   <div className="flex items-end gap-3">
                     <div className="flex flex-col space-y-1.5">
                       <span className="text-[10px] font-bold text-slate-400 text-center">单句循环</span>
-                      <button onClick={() => { setIsLooping(!isLooping); setLoopMode(isLooping ? 'off' : 'sentence') }}
+                      <button onClick={() => changeLoopMode(isLooping ? 'off' : 'sentence')}
                         className={`flex items-center space-x-1.5 px-4 py-2 border rounded-xl text-xs font-bold tracking-wide transition-all cursor-pointer ${isLooping ? 'bg-indigo-600 border-indigo-600 text-white shadow-sm scale-105' : 'bg-slate-50 border-slate-200/50 text-slate-600 hover:bg-slate-100'}`}>
                         <Repeat className={`h-3.5 w-3.5 ${isLooping ? 'animate-spin' : ''}`} />
                         <span>{isLooping ? '循环中' : '单句循环'}</span>
