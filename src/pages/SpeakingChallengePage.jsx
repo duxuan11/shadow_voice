@@ -325,6 +325,8 @@ export default function SpeakingChallengePage() {
     }
     return (
       <StageChat
+        minTurns={challenge.minTurns}
+        maxTurns={challenge.maxTurns}
         step={5}
         messages={steps[4]?.answers || []}
         record={steps[4]}

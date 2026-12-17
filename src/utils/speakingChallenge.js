@@ -105,11 +105,11 @@ export function chatUserTurns(messages) {
   return (Array.isArray(messages) ? messages : []).filter((m) => m?.role === 'user').length
 }
 
-export function canFinishChat(messages) {
+export function canFinishChat(messages, minTurns = CHAT_MIN_TURNS, maxTurns = CHAT_MAX_TURNS) {
   const userTurns = chatUserTurns(messages)
-  if (userTurns >= CHAT_MAX_TURNS) return { can: true, reason: 'max', userTurns }
-  if (userTurns < CHAT_MIN_TURNS) {
-    return { can: false, reason: `还需要 ${CHAT_MIN_TURNS - userTurns} 轮`, userTurns }
+  if (userTurns >= maxTurns) return { can: true, reason: 'max', userTurns }
+  if (userTurns < minTurns) {
+    return { can: false, reason: `还需要 ${minTurns - userTurns} 轮`, userTurns }
   }
   return { can: true, reason: 'ok', userTurns }
 }

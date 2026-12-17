@@ -205,3 +205,24 @@ test('normalizeFinish 缺 summary 时判定失败', () => {
   assert.equal(normalizeFinish({ report: {} }, { metrics: {} }).ok, false)
   assert.equal(normalizeFinish(null, { metrics: {} }).ok, false)
 })
+
+test('video duration controls task sizes, speaking time and chat limits', () => {
+  const { challengePlan } = require('./challenge.cjs')
+  for (const [duration, recall, chunks, targetSeconds, minTurns, maxTurns] of [
+    [29, 1, 2, 30, 2, 3], [30, 2, 3, 60, 3, 5], [89, 2, 3, 60, 3, 5],
+    [90, 3, 5, 90, 5, 8], [0, 3, 5, 90, 5, 8], [300, 4, 6, 120, 6, 10],
+  ]) {
+    const plan = challengePlan(duration)
+    assert.deepEqual(plan, { recall, chunks, transformations: chunks, targetSeconds, minTurns, maxTurns })
+    const { user } = buildChallengePrompt({ plan })
+    assert.ok(user.includes(`chunks 恰好 ${chunks} 条`))
+    const raw = goodRaw()
+    raw.recall.push({ qEn: 'What happened next?' })
+    raw.transformations.push({ situationCn: '请向朋友介绍酒店' })
+    raw.chunks.push({ en: 'the room', cn: '房间', evidence: SEGMENTS[1].textEn })
+    const result = normalizeChallenge(raw, { segmentsText: TRANSCRIPT, plan })
+    assert.ok(result.ok, result.reason)
+    const c = result.challenge
+    assert.deepEqual([c.recall.length, c.chunks.length, c.transformations.length, c.topicSpeaking.targetSeconds], [recall, chunks, chunks, targetSeconds])
+  }
+})
