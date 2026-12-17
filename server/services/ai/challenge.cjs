@@ -1,5 +1,5 @@
 // 每日口语挑战 AI 层（生成部分）：
-//  - 一次调用产出整套五步静态任务（3 个复述题 / 5 个语块 / 5 个情境 / 1 个话题）
+//  - 一次调用产出整套五步静态任务（按视频时长调整）
 //  - 输出归一化 + 字幕取证：任何 chunk 的 evidence 必须能在该视频字幕里找到，
 //    不足时用「字幕衍生」的兜底池补齐，仍不足则判定失败（绝不凭空编造）。
 // 纯函数：零网络调用，便于单测；网络调用在 routes/challenge.cjs。
@@ -26,7 +26,7 @@ const SYSTEM_GENERATE = [
   '- 语块 2–6 个词、口语高频、可迁移（例如 check in / it turns out that / hold my bags）。',
   '- 复述题问的是视频内容，必须能靠"看过视频"回答，不要问语法。',
   '- 情境题用中文写，是**新的生活情境**，不是视频原句的翻译。',
-  '- 话题要能从视频主题自然延伸，让学习者能连续说 60–120 秒。',
+  '- 话题要能从视频主题自然延伸，适合指定的表达时长。',
   '- 中文说明自然口语化；英文是现代口语。',
   '- 只输出一个 JSON 对象，不要 Markdown 代码块、不要任何解释。',
 ].join('\n')
@@ -35,6 +35,15 @@ const LEVEL_HINT = {
   初级: '学习者水平：初级。语块用最基础的日常搭配，复述题问 who / what / where。',
   中级: '学习者水平：中级。语块可以是常见框架（it turns out that… / I’d rather…），复述题问 how / why。',
   高级: '学习者水平：高级。语块可以带态度与逻辑（the thing is… / that’s not to say…），复述题问观点与论证。',
+}
+
+// Durations are in seconds. Unknown durations retain the standard workload.
+function challengePlan(duration) {
+  const seconds = Number(duration)
+  if (seconds > 0 && seconds < 30) return { recall: 1, chunks: 2, transformations: 2, targetSeconds: 30, minTurns: 2, maxTurns: 3 }
+  if (seconds > 0 && seconds < 90) return { recall: 2, chunks: 3, transformations: 3, targetSeconds: 60, minTurns: 3, maxTurns: 5 }
+  if (Number.isFinite(seconds) && seconds >= 300) return { recall: 4, chunks: 6, transformations: 6, targetSeconds: 120, minTurns: 6, maxTurns: 10 }
+  return { recall: RECALL_COUNT, chunks: CHUNK_COUNT, transformations: TRANSFORMATION_COUNT, targetSeconds: DEFAULT_TOPIC_SECONDS, minTurns: 5, maxTurns: 8 }
 }
 
 function asStr(v) {
@@ -95,14 +104,14 @@ function findEvidenceLine(phrase, segments) {
 
 // 兜底语块池：只用字幕里真实存在的表达，且必须有中文释义（不编造释义）。
 // ① ai_cache 的 topics-v1（有就用）② 本地规则提取（conversation.cjs 的 localExtractTopics）。
-function buildFallbackChunks({ segments = [], cachedTopics = null } = {}) {
+function buildFallbackChunks({ segments = [], cachedTopics = null, plan = challengePlan() } = {}) {
   const segs = Array.isArray(segments) ? segments : []
   const transcript = segs.map((s) => asStr(s?.textEn)).join(' ')
   const out = []
   const seen = new Set()
 
   const push = (phrase, meaning, source) => {
-    if (out.length >= CHUNK_COUNT) return
+    if (out.length >= plan.chunks) return
     const en = asStr(phrase).replace(/\s+/g, ' ').trim()
     const cn = asStr(meaning).trim()
     const key = normalizeChunkKey(en)
@@ -123,7 +132,7 @@ function buildFallbackChunks({ segments = [], cachedTopics = null } = {}) {
     }
   }
 
-  if (out.length < CHUNK_COUNT) {
+  if (out.length < plan.chunks) {
     const local = localExtractTopics(segs)
     for (const p of Array.isArray(local?.phrases) ? local.phrases : []) {
       push(p?.phrase, p?.meaning, 'local')
@@ -133,11 +142,11 @@ function buildFallbackChunks({ segments = [], cachedTopics = null } = {}) {
     }
   }
 
-  return out.slice(0, CHUNK_COUNT)
+  return out.slice(0, plan.chunks)
 }
 
 function buildChallengePrompt({
-  videoTitle, description, topic, videoLevel, segments = [], variant = 1, avoid = null,
+  videoTitle, description, topic, videoLevel, segments = [], variant = 1, avoid = null, plan = challengePlan(),
 } = {}) {
   const lines = [
     `视频标题：${asStr(videoTitle).trim() || '(未命名)'}`,
@@ -185,15 +194,15 @@ function buildChallengePrompt({
   lines.push(' "recall":[{"qEn":"English question","qCn":"中文问题","focusCn":"想听到的要点"}],')
   lines.push(' "chunks":[{"en":"chunk","cn":"中文释义","evidence":"字幕原句","usageCn":"造句提示"}],')
   lines.push(' "transformations":[{"situationCn":"中文情境","targetChunkId":0,"hintCn":"提示"}],')
-  lines.push(' "topicSpeaking":{"promptEn":"English topic","promptCn":"中文话题","pointsCn":["要点1","要点2"],"targetSeconds":90}}')
-  lines.push(`数量硬要求：recall 恰好 ${RECALL_COUNT} 条、chunks 恰好 ${CHUNK_COUNT} 条、transformations 恰好 ${TRANSFORMATION_COUNT} 条。`)
+  lines.push(` "topicSpeaking":{"promptEn":"English topic","promptCn":"中文话题","pointsCn":["要点1","要点2"],"targetSeconds":${plan.targetSeconds}}}`)
+  lines.push(`数量硬要求：recall 恰好 ${plan.recall} 条、chunks 恰好 ${plan.chunks} 条、transformations 恰好 ${plan.transformations} 条。`)
   lines.push('chunks 里每条 evidence 必须是上面字幕里逐字出现的一句英文。')
 
   return { system: SYSTEM_GENERATE, user: lines.join('\n') }
 }
 
 // 归一化整组挑战；不合格返回 { ok:false, reason }，永不 throw。
-function normalizeChallenge(raw, { segmentsText = '', fallbackChunks = [] } = {}) {
+function normalizeChallenge(raw, { segmentsText = '', fallbackChunks = [], plan = { ...challengePlan(), targetSeconds: null } } = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const transcript = asStr(segmentsText)
 
@@ -207,10 +216,10 @@ function normalizeChallenge(raw, { segmentsText = '', fallbackChunks = [] } = {}
       qCn: asStr(item?.qCn).trim().slice(0, 120),
       focusCn: asStr(item?.focusCn).trim().slice(0, 80),
     })
-    if (recall.length >= RECALL_COUNT) break
+    if (recall.length >= plan.recall) break
   }
-  if (recall.length < RECALL_COUNT) {
-    return { ok: false, reason: `有效复述题不足 ${RECALL_COUNT} 条（${recall.length} 条）` }
+  if (recall.length < plan.recall) {
+    return { ok: false, reason: `有效复述题不足 ${plan.recall} 条（${recall.length} 条）` }
   }
 
   const seen = new Set()
@@ -242,17 +251,17 @@ function normalizeChallenge(raw, { segmentsText = '', fallbackChunks = [] } = {}
   }
 
   for (const item of Array.isArray(src.chunks) ? src.chunks : []) {
-    if (chunks.length >= CHUNK_COUNT) break
+    if (chunks.length >= plan.chunks) break
     takeChunk(item?.en, item?.cn, item?.evidence, item?.usageCn, false, null)
   }
-  if (chunks.length < CHUNK_COUNT) {
+  if (chunks.length < plan.chunks) {
     for (const f of Array.isArray(fallbackChunks) ? fallbackChunks : []) {
-      if (chunks.length >= CHUNK_COUNT) break
+      if (chunks.length >= plan.chunks) break
       takeChunk(f?.en, f?.cn, f?.evidence, f?.usageCn, true, f?.source)
     }
   }
-  if (chunks.length < CHUNK_COUNT) {
-    return { ok: false, reason: `有效语块不足 ${CHUNK_COUNT} 条（${chunks.length} 条）` }
+  if (chunks.length < plan.chunks) {
+    return { ok: false, reason: `有效语块不足 ${plan.chunks} 条（${chunks.length} 条）` }
   }
 
   const transformations = []
@@ -263,13 +272,13 @@ function normalizeChallenge(raw, { segmentsText = '', fallbackChunks = [] } = {}
     transformations.push({
       id: transformations.length,
       situationCn: situationCn.slice(0, 240),
-      targetChunkId: Number.isInteger(t) && t >= 0 && t < CHUNK_COUNT ? t : null,
+      targetChunkId: Number.isInteger(t) && t >= 0 && t < plan.chunks ? t : null,
       hintCn: asStr(item?.hintCn).trim().slice(0, 120),
     })
-    if (transformations.length >= TRANSFORMATION_COUNT) break
+    if (transformations.length >= plan.transformations) break
   }
-  if (transformations.length < TRANSFORMATION_COUNT) {
-    return { ok: false, reason: `有效情境不足 ${TRANSFORMATION_COUNT} 条（${transformations.length} 条）` }
+  if (transformations.length < plan.transformations) {
+    return { ok: false, reason: `有效情境不足 ${plan.transformations} 条（${transformations.length} 条）` }
   }
 
   const ts = src.topicSpeaking && typeof src.topicSpeaking === 'object' ? src.topicSpeaking : {}
@@ -286,7 +295,7 @@ function normalizeChallenge(raw, { segmentsText = '', fallbackChunks = [] } = {}
       title: asStr(src.title).trim().slice(0, 40) || '口语挑战',
       topicEn: asStr(src.topicEn).trim().slice(0, 80),
       topicCn: asStr(src.topicCn).trim().slice(0, 40),
-      source: aiVerified >= CHUNK_COUNT ? 'subtitle' : (fallbackSource || 'local'),
+      source: aiVerified >= plan.chunks ? 'subtitle' : (fallbackSource || 'local'),
       recall,
       chunks,
       transformations,
@@ -294,7 +303,7 @@ function normalizeChallenge(raw, { segmentsText = '', fallbackChunks = [] } = {}
         promptEn,
         promptCn,
         pointsCn: cleanList(ts.pointsCn, 3),
-        targetSeconds: Math.round(clamp(ts.targetSeconds || DEFAULT_TOPIC_SECONDS, MIN_TOPIC_SECONDS, MAX_TOPIC_SECONDS)),
+        targetSeconds: plan.targetSeconds ?? Math.round(clamp(ts.targetSeconds || DEFAULT_TOPIC_SECONDS, MIN_TOPIC_SECONDS, MAX_TOPIC_SECONDS)),
       },
     },
   }
@@ -332,10 +341,10 @@ const SYSTEM_STEP_FEEDBACK = [
 ].join('\n')
 
 const STEP_TASK_TEXT = {
-  1: '第 1 步 Video Recall：学习者不看字幕，用英文回答 3 个关于视频内容的问题。评价重点：是否覆盖了视频里的关键观点（对照字幕摘要）、信息是否准确、语法与表达。',
+  1: '第 1 步 Video Recall：学习者不看字幕，用英文回答关于视频内容的问题。评价重点：是否覆盖了视频里的关键观点（对照字幕摘要）、信息是否准确、语法与表达。',
   2: '第 2 步 Chunk Activation：学习者看到中文释义，先说出英文语块，再用它造一句自己的话。评价重点：语块是否还原正确（chunkRestored）、造句是否自然且语义通顺。',
-  3: '第 3 步 Sentence Transformation：学习者用英文表达 5 个中文情境，不能照抄视频原句。评价重点：是否传达到情境、是否用上目标语块、句子是否自然。',
-  4: '第 4 步 Topic Speaking：学习者围绕话题连续说了 60–120 秒。评价重点：观点是否展开、用了哪些语块、词汇丰富度、连贯性与填充词。',
+  3: '第 3 步 Sentence Transformation：学习者用英文表达中文情境，不能照抄视频原句。评价重点：是否传达到情境、是否用上目标语块、句子是否自然。',
+  4: '第 4 步 Topic Speaking：学习者围绕话题连续表达。评价重点：观点是否展开、用了哪些语块、词汇丰富度、连贯性与填充词。',
   5: '第 5 步 AI Conversation：学习者与你就视频话题聊了几轮。评价重点：是否回应追问、是否自发复用本视频语块、表达是否自然。',
 }
 
@@ -356,6 +365,7 @@ function stepTaskBlock(step, challenge) {
   }
   if (step === 4 && challenge?.topicSpeaking) {
     const ts = challenge.topicSpeaking
+    lines.push(`目标时长：${ts.targetSeconds} 秒`)
     lines.push(`话题：${ts.promptEn || ''}${ts.promptCn ? ` / ${ts.promptCn}` : ''}`)
     if (Array.isArray(ts.pointsCn) && ts.pointsCn.length) lines.push(`要点提示：${ts.pointsCn.join('；')}`)
   }
@@ -603,6 +613,7 @@ function normalizeFinish(raw, { metrics, chunks = [] } = {}) {
 }
 
 module.exports = {
+  challengePlan,
   RECALL_COUNT,
   CHUNK_COUNT,
   TRANSFORMATION_COUNT,

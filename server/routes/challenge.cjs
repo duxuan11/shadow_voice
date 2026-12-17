@@ -13,7 +13,7 @@ const {
   upsertIntroduced, listForVideo, bucketsOf, applyUsage,
 } = require('../lib/chunkMastery.cjs')
 const {
-  RECALL_COUNT, CHUNK_COUNT, TRANSFORMATION_COUNT,
+  challengePlan,
   buildChallengePrompt, normalizeChallenge, buildFallbackChunks, buildTranscriptDigest,
   buildStepFeedbackPrompt, normalizeStepFeedback, buildChatTurnPrompt, normalizeChatReply,
   buildFinishPrompt, normalizeFinish,
@@ -237,8 +237,10 @@ router.post('/:videoId/generate', authMiddleware, async (req, res) => {
       [req.userId, video.id]
     )
     const variant = Number(last?.v ?? 0) + 1
-    const fallbackChunks = buildFallbackChunks({ segments, cachedTopics: cachedTopics(video.id) })
+    const plan = challengePlan(video.duration)
+    const fallbackChunks = buildFallbackChunks({ plan, segments, cachedTopics: cachedTopics(video.id) })
     const prompt = buildChallengePrompt({
+      plan,
       videoTitle: video.title,
       description: video.description || '',
       topic: video.topic || '',
@@ -272,7 +274,7 @@ router.post('/:videoId/generate', authMiddleware, async (req, res) => {
       }
 
       if (json) {
-        normalized = normalizeChallenge(json, { segmentsText, fallbackChunks })
+        normalized = normalizeChallenge(json, { segmentsText, fallbackChunks, plan })
         if (normalized.ok) break
         lastReason = normalized.reason
       } else {
@@ -283,7 +285,7 @@ router.post('/:videoId/generate', authMiddleware, async (req, res) => {
         messages.push({ role: 'assistant', content: String(content ?? '') })
         messages.push({
           role: 'user',
-          content: `上一轮输出不合格（${lastReason}）。请重新只输出一个 JSON 对象：recall 恰好 ${RECALL_COUNT} 条、chunks 恰好 ${CHUNK_COUNT} 条（每条 evidence 必须是字幕原句）、transformations 恰好 ${TRANSFORMATION_COUNT} 条。`,
+          content: `上一轮输出不合格（${lastReason}）。请重新只输出一个 JSON 对象：recall 恰好 ${plan.recall} 条、chunks 恰好 ${plan.chunks} 条（每条 evidence 必须是字幕原句）、transformations 恰好 ${plan.transformations} 条。`,
         })
       }
     }
@@ -293,7 +295,7 @@ router.post('/:videoId/generate', authMiddleware, async (req, res) => {
       return res.status(503).json({ error: '生成失败（AI 服务暂不可用），请重试' })
     }
 
-    const challenge = normalized.challenge
+    const challenge = { ...normalized.challenge, minTurns: plan.minTurns, maxTurns: plan.maxTurns }
     let created = null
     for (let i = 0; i < 2; i += 1) {
       const latest = get(
@@ -608,8 +610,8 @@ router.post('/:challengeId/chat', authMiddleware, async (req, res) => {
     const text = clampText(req.body?.text)
 
     if (messages.length > 0 && !text) return res.status(400).json({ error: '缺少 text' })
-    if (userTurns >= CHAT_MAX_TURNS) {
-      return res.status(400).json({ error: `本轮对话已达上限（${CHAT_MAX_TURNS} 轮），请结束对话` })
+    if (userTurns >= (challenge.maxTurns ?? CHAT_MAX_TURNS)) {
+      return res.status(400).json({ error: `本轮对话已达上限（${challenge.maxTurns ?? CHAT_MAX_TURNS} 轮），请结束对话` })
     }
     if (!isConfigured()) return res.status(503).json({ error: 'AI 未配置（AI_API_KEY 为空）' })
 
@@ -658,7 +660,7 @@ router.post('/:challengeId/chat', authMiddleware, async (req, res) => {
       reply: normalized.reply,
       messages: nextMessages,
       userTurns: newTurns,
-      canFinish: newTurns >= CHAT_MIN_TURNS,
+      canFinish: newTurns >= (challenge.minTurns ?? CHAT_MIN_TURNS),
     })
   } catch (err) {
     console.error('[challenge] 对话异常:', err)
@@ -678,9 +680,9 @@ router.post('/:challengeId/finish', authMiddleware, async (req, res) => {
     const messages = Array.isArray(chatRecord?.answers) ? chatRecord.answers : []
     const userTurns = messages.filter((m) => m?.role === 'user').length
 
-    if (userTurns < CHAT_MIN_TURNS) {
+    if (userTurns < (challenge.minTurns ?? CHAT_MIN_TURNS)) {
       return res.status(400).json({
-        error: `还需要至少 ${CHAT_MIN_TURNS} 轮对话（当前 ${userTurns} 轮）`,
+        error: `还需要至少 ${challenge.minTurns ?? CHAT_MIN_TURNS} 轮对话（当前 ${userTurns} 轮）`,
       })
     }
     const incomplete = [0, 1, 2, 3].filter((i) => steps[i]?.status !== 'completed')
