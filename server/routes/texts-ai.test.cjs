@@ -15,13 +15,24 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-texts-ai-test-'))
 process.env.SHADOW_VOICE_DB = path.join(tmpDir, 'test.db')
 
 let translateMode = 'ok' // 'ok' | 'partial' | 'fail'
+let aiCalls = 0
 const realFetch = global.fetch
 global.fetch = async (url, opts = {}) => {
   if (!String(url).includes('/chat/completions')) return realFetch(url, opts)
+  aiCalls++
   const body = JSON.parse(opts.body)
   const system = body.messages[0].content
   const user = body.messages.at(-1).content
   if (translateMode === 'fail') return { ok: false, status: 500, text: async () => 'boom' }
+  if (system.includes('美式口语教练')) {
+    const groups = [1, 2, 3].map(n => ({
+      title: '做晚饭' + n,
+      sentences: Array.from({ length: 10 }, (_, i) => ({
+        en: (system.includes('独白') ? 'I need a pan ' : 'A: Pass me the pan ') + n + '-' + i + '.', cn: '把锅递给我。', note: 'pass 表示递给。'
+      })),
+    }))
+    return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ groups }) } }] }) }
+  }
   if (system.includes('译者') || user.includes('i 从 0 开始')) {
     const idx = [...user.matchAll(/^(\d+)\. /gm)].map(m => Number(m[1]))
     const items = idx.map(i => ({ i, cn: `中文${i}` }))
@@ -219,4 +230,56 @@ test('分批翻译时前一批成功就先落库（中断也不全丢）', async
   assert.equal(created.body.translation, 'partial')
   const cnFilled = created.body.doc.sentences.filter(s => s.cn).length
   assert.equal(cnFilled, 50, `第一批应已落库，实际 ${cnFilled}`)
+})
+
+test('情景对话：校验、草稿隔离、失败回退、批量保存和续练', async () => {
+  const config = { scene: '厨房生活' }
+  assert.equal((await api('POST', '/generate', { scene: '自定义场景', custom: ' ' })).status, 400)
+  assert.equal((await api('POST', '/generate', { count: 5, lines: 20 })).status, 400)
+  const result = await api('POST', '/generate', config)
+  assert.equal(result.status, 200)
+  const { draft } = result.body
+  assert.equal(draft.groups.length, 3)
+  assert.equal(draft.groups[0].sentences.length, 10)
+  assert.equal((await api('GET', '', null, OTHER)).body.draft, null)
+  assert.equal((await api('POST', '/save-scenes', draft, OTHER)).status, 409)
+  assert.equal((await api('POST', '/generate', { ...config, lines: 9 })).status, 502)
+  assert.deepEqual((await api('GET', '')).body.draft, draft)
+  assert.equal((await api('POST', '/save-scenes', { ...draft, groups: draft.groups.slice(1) })).status, 400)
+  draft.groups[0].sentences[0].cn = '帮我把锅拿过来。'
+  const calls = aiCalls
+  const saved = await api('POST', '/save-scenes', draft)
+  assert.equal(saved.status, 201)
+  assert.equal(new Set(saved.body.ids).size, 3)
+  assert.equal((await api('POST', '/save-scenes', draft)).status, 409)
+  const list = (await api('GET', '')).body
+  assert.equal(list.draft, null)
+  assert.equal(list.docs.filter(d => d.scene === config.scene && d.createdAt && d.cnReady).length, 3)
+  const path = '/' + saved.body.ids[0]
+  const { doc } = (await api('GET', path)).body
+  assert.equal(doc.sentences[0].cn, '帮我把锅拿过来。')
+  assert.equal(doc.sentences[1].section, 'B')
+  assert.ok(!doc.sourceText.includes('A:'))
+  assert.equal((await api('PUT', path + '/progress', { lastTab: 'translate', translateCursor: 5 })).status, 200)
+  await api('PUT', path, { ...doc, title: '新标题' })
+  const { progress } = (await api('GET', path)).body
+  assert.equal(progress.lastTab, 'translate')
+  assert.equal(progress.translateCursor, 5)
+  assert.equal((await api('POST', path + '/restart', {}, OTHER)).status, 403)
+  assert.equal((await api('POST', path + '/restart')).status, 204)
+  assert.equal((await api('GET', path)).body.progress.translateCursor, 0)
+  doc.sentences[0].en = 'Grab the pan for me.'
+  await api('PUT', path + '/progress', { shadowCursor: 2 })
+  assert.equal((await api('PUT', path, doc)).status, 200)
+  const updated = (await api('GET', path)).body
+  assert.equal(updated.progress.shadowCursor, 0)
+  assert.equal(updated.doc.sentences[0].en, doc.sentences[0].en)
+  assert.equal(aiCalls, calls)
+  assert.equal((await api('POST', '/generate', config)).status, 502)
+})
+
+test('自定义独白不显示人物标签', async () => {
+  const res = await api('POST', '/generate', { scene: '自定义场景', custom: '调试电脑', type: '独白' })
+  assert.equal(res.status, 200)
+  assert.equal(res.body.draft.groups[0].sentences[0].section, '')
 })

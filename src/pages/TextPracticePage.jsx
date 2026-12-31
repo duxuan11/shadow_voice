@@ -5,7 +5,8 @@ import {
   Loader2, Sparkles, X,
 } from 'lucide-react'
 import { useAuth } from '../context/auth-context'
-import { statusLabel, formatDate, buildUpdatePayload } from '../utils/textPractice'
+import SceneEditor from '../components/SceneEditor'
+import { statusLabel, localDay, buildUpdatePayload } from '../utils/textPractice'
 
 const MAX_TITLE = 100
 const MAX_TEXT = 20000
@@ -18,6 +19,10 @@ export default function TextPracticePage() {
   const navigate = useNavigate()
   const { authFetch, isGuest } = useAuth()
 
+  const [options, setOptions] = useState(null)
+  const [draft, setDraft] = useState(null)
+  const [scene, setScene] = useState('')
+  const [day, setDay] = useState('')
   const [docs, setDocs] = useState([])
   const [aiConfigured, setAiConfigured] = useState(true)
   const [loading, setLoading] = useState(true)
@@ -47,6 +52,8 @@ export default function TextPracticePage() {
         if (!res.ok) throw new Error('加载失败，请重试')
         const data = await res.json()
         if (cancelled) return
+        setOptions(data.sceneOptions)
+        setDraft(data.draft)
         setDocs(Array.isArray(data.docs) ? data.docs : [])
         setAiConfigured(!!data.aiConfigured)
       } catch (err) {
@@ -78,6 +85,11 @@ export default function TextPracticePage() {
       if (res.status === 404) throw new Error('文本不存在或已删除')
       if (!res.ok) throw new Error('打开失败，请重试')
       const data = await res.json()
+      if (data.doc.scene) {
+        setForm(data.doc)
+        setMode('scene')
+        return
+      }
       setMode('edit')
       setForm({
         id: data.doc.id,
@@ -144,6 +156,21 @@ export default function TextPracticePage() {
     }
   }
 
+  const restart = async (doc) => {
+    if (!window.confirm('重新练习会清空《' + doc.title + '》的跟读和汉译英进度，继续？')) return
+    setBusyId(doc.id)
+    try {
+      const res = await authFetch('/texts/' + doc.id + '/restart', { method: 'POST' })
+      if (!res.ok) throw Error('重置失败')
+      navigate('/texts/' + doc.id)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const visible = docs.filter(d => (!scene || d.scene === scene) && (!day || localDay(d.createdAt) === day))
   if (isGuest) return null
 
   return (
@@ -160,7 +187,7 @@ export default function TextPracticePage() {
           </button>
           <div className="min-w-0">
             <h1 className="text-base font-extrabold text-slate-800 tracking-tight">📄 文本练习</h1>
-            <p className="text-[11px] text-slate-500 truncate">粘贴英文技术文档 / README / 邮件，练跟读与汉译英</p>
+            <p className="text-[11px] text-slate-500 truncate">用生活对话或自选英文练跟读与汉译英</p>
           </div>
           {mode === 'list' && (
             <button
@@ -173,6 +200,23 @@ export default function TextPracticePage() {
           )}
         </header>
 
+        {mode === 'list' && options && (
+          <div className="flex flex-wrap gap-2 items-center text-xs text-slate-600">
+            <button disabled={!aiConfigured && !draft} onClick={() => setMode('scene')}
+              className="mr-auto inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-2 font-bold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer">
+              <Sparkles size={14} />AI 生成情景对话{draft && ' · 查看草稿'}
+            </button>
+            <select aria-label="场景分类" className="bg-white border border-slate-200 rounded-lg p-2" value={scene} onChange={e => setScene(e.target.value)}>
+              <option value="">全部场景</option>
+              {['手动导入', ...Object.keys(options.scenes)].map(name => <option key={name}>{name}</option>)}
+            </select>
+            <input type="date" aria-label="创建日期" className="bg-white border border-slate-200 rounded-lg p-2" value={day} onChange={e => setDay(e.target.value)} />
+            {(scene || day) && <button className="text-indigo-600 cursor-pointer" onClick={() => { setDay(''); setScene('') }}>清除筛选</button>}
+          </div>
+        )}
+        {mode === 'scene' && <SceneEditor options={options} draft={draft} doc={form.id ? form : null}
+          configured={aiConfigured} onCancel={() => { closeForm(); reload() }} onSaved={id => navigate('/texts/' + id)} />}
+
         {!aiConfigured && mode === 'list' && (
           <div className="flex items-start gap-2 rounded-xl border border-amber-100 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-700">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
@@ -180,7 +224,7 @@ export default function TextPracticePage() {
           </div>
         )}
 
-        {mode !== 'list' && (
+        {(mode === 'new' || mode === 'edit') && (
           <section className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-extrabold text-slate-800">
@@ -274,7 +318,8 @@ export default function TextPracticePage() {
 
         {mode === 'list' && !loading && !error && docs.length > 0 && (
           <ul className="space-y-2.5">
-            {docs.map((doc) => (
+            {!visible.length && <li className="text-center text-sm text-slate-500 py-8">没有符合筛选条件的练习</li>}
+            {visible.map((doc) => (
               <li key={doc.id} className="rounded-2xl bg-white border border-slate-200 p-3.5 space-y-2.5">
                 <div className="flex items-start gap-2">
                   <button
@@ -284,6 +329,7 @@ export default function TextPracticePage() {
                   >
                     <h3 className="text-sm font-extrabold text-slate-800 truncate">{doc.title}</h3>
                     <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500">
+                      <span className="font-bold text-indigo-600">{doc.scene}</span>
                       <span>{doc.sentenceCount} 句</span>
                       <span className="text-slate-300">·</span>
                       <span>跟读 {doc.shadowDone}/{doc.sentenceCount}</span>
@@ -291,7 +337,7 @@ export default function TextPracticePage() {
                       <span>翻译 {doc.translateDone}/{doc.sentenceCount}</span>
                       {doc.truncated && <span className="text-amber-600">仅前 200 句</span>}
                       <span className="text-slate-300">·</span>
-                      <span>{formatDate(doc.updatedAt)}</span>
+                      <span>创建于 {localDay(doc.createdAt)}</span>
                     </div>
                   </button>
                   <div className="shrink-0 flex flex-col items-end gap-1">
@@ -310,7 +356,7 @@ export default function TextPracticePage() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => navigate(`/texts/${doc.id}`)}
@@ -318,6 +364,8 @@ export default function TextPracticePage() {
                   >
                     继续学习<ChevronRight className="h-3 w-3" />
                   </button>
+                  <button disabled={busyId === doc.id} onClick={() => restart(doc)}
+                    className="rounded-lg bg-indigo-50 px-2.5 py-1.5 text-[11px] font-bold text-indigo-600 cursor-pointer">重新练习</button>
                   <button
                     type="button"
                     onClick={() => openEdit(doc)}

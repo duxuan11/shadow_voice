@@ -114,5 +114,12 @@ export function buildUpdatePayload({ title, text, originalText }) {
 
 /** 首屏默认 Tab：已练完的文本先看完成面板 */
 export function initialTab(progress) {
-  return progress?.status === 'completed' ? 'translate' : 'shadow'
+  return progress?.status === 'completed' || progress?.lastTab === 'translate' ? 'translate' : 'shadow'
+}
+
+export function localDay(value) {
+  if (!value) return ''
+  const date = new Date(value.includes(' ') ? value.replace(' ', 'T') + 'Z' : value)
+  if (Number.isNaN(date.getTime())) return ''
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('-')
 }

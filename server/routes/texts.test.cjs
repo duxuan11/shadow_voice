@@ -124,3 +124,11 @@ test('translate：AI 未配置 → 503', async () => {
   assert.equal(res.status, 503)
   assert.match(res.body.error, /AI 未配置/)
 })
+
+test('无 AI 时生成返回 503，历史手动文本保留分类和日期', async () => {
+  assert.equal((await api('POST', '/generate', {})).status, 503)
+  const created = await create()
+  const doc = (await api('GET', '')).body.docs.find(d => d.id === created.body.doc.id)
+  assert.equal(doc.scene, '手动导入')
+  assert.ok(doc.createdAt)
+})

@@ -94,7 +94,12 @@ export default function TextDocPage() {
         setAiConfigured(!!data.aiConfigured)
         setTab(initialTab(data.progress))
         setShadowIdx(resumeIndex(data.progress?.shadow, data.progress?.shadowCursor, list.length))
-        setTranslateIdx(resumeIndex(data.progress?.answers, data.progress?.translateCursor, list.length))
+        const idx = resumeIndex(data.progress?.answers, data.progress?.translateCursor, list.length)
+        setTranslateIdx(idx)
+        const saved = data.progress?.answers?.find(a => a.index === idx)
+        setAnswer(saved?.userText || '')
+        setReview(reviewFromSavedAnswer(saved))
+        setRevealed(!!saved?.revealedAnswer)
       } catch (err) {
         if (!cancelled) setError(err.message || '加载失败，请重试')
       } finally {
@@ -129,6 +134,7 @@ export default function TextDocPage() {
     if (next === tab || !doc) return
     speakerRef.current?.stop()
     setTab(next)
+    remember({ lastTab: next })
     setShowCn(false)
     if (next === 'translate') hydrateTranslate(translateIdx)
   }
@@ -137,17 +143,25 @@ export default function TextDocPage() {
     if (index < 0 || index >= total) return
     speakerRef.current?.stop()
     setShadowIdx(index)
+    remember({ shadowCursor: index, lastTab: 'shadow' })
   }
 
   const goTranslate = (index) => {
     if (index < 0 || index >= total) return
     setTranslateIdx(index)
+    remember({ translateCursor: index, lastTab: 'translate' })
     hydrateTranslate(index)
   }
 
   const playSentence = () => {
     if (!current?.en) return
     speakerRef.current?.speak(current.en)
+  }
+
+  const remember = (body) => {
+    authFetch('/texts/' + id + '/progress', { method: 'PUT', body: JSON.stringify(body), keepalive: true })
+      .then(res => { if (!res.ok) setToast('进度保存失败') })
+      .catch(() => setToast('进度保存失败'))
   }
 
   const putProgress = async (body) => {
@@ -374,9 +388,9 @@ export default function TextDocPage() {
               <>
                 <div className="fixed inset-0 z-10" onClick={() => setShowMenu(false)} />
                 <div className="absolute right-0 mt-1 w-44 bg-white rounded-xl shadow-lg border border-slate-100 py-1 z-20">
-                  <button type="button" onClick={regenerateChinese} className="flex items-center gap-2 w-full px-3 py-2.5 text-left text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer">
+                  {!doc.scene && <button type="button" onClick={regenerateChinese} className="flex items-center gap-2 w-full px-3 py-2.5 text-left text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer">
                     <RefreshCw className="h-3.5 w-3.5" />重新生成中文
-                  </button>
+                  </button>}
                   <button type="button" onClick={renameTitle} className="flex items-center gap-2 w-full px-3 py-2.5 text-left text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer">
                     <PencilLine className="h-3.5 w-3.5" />编辑标题
                   </button>
@@ -467,6 +481,17 @@ export default function TextDocPage() {
 
             {current && tab === 'shadow' && (
               <section className="space-y-3">
+                {doc.scene && <details className="rounded-xl border border-slate-200 bg-white p-3 text-sm">
+                  <summary className="cursor-pointer font-bold text-indigo-600">{doc.scene} · 查看双语全文</summary>
+                  <ol className="mt-2 max-h-72 overflow-y-auto">
+                    {sentences.map(s => <li key={s.i}>
+                      <button onClick={() => goShadow(s.i)} className={'w-full cursor-pointer rounded-lg p-2 text-left hover:bg-indigo-50 ' + (shadowIdx === s.i ? 'bg-indigo-50' : '')}>
+                        <span className="font-bold text-indigo-500">{s.section || s.i + 1} </span>{s.en}
+                        <span className="block text-xs text-slate-500">{s.cn}</span>
+                      </button>
+                    </li>)}
+                  </ol>
+                </details>}
                 <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
                   {current.section && (
                     <span className="inline-block text-[10px] font-bold text-indigo-500 bg-indigo-50 px-2 py-0.5 rounded-full">
@@ -474,6 +499,10 @@ export default function TextDocPage() {
                     </span>
                   )}
                   <p className="text-base font-bold text-slate-800 leading-relaxed break-words">{current.en}</p>
+                  {current.note && <details key={shadowIdx} className="rounded-lg bg-indigo-50 p-3 text-xs text-indigo-800">
+                    <summary className="cursor-pointer font-bold">语句解析</summary>
+                    <p className="mt-2 leading-relaxed">{current.note}</p>
+                  </details>}
 
                   <div className="flex items-center gap-2">
                     <button
