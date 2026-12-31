@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   cnReady, missingCnCount, shadowDoneCount, translateDoneCount, percent,
   resumeIndex, findShadow, reviewFromSavedAnswer, avgScore, statusLabel, formatDate,
-  buildUpdatePayload, initialTab,
+  buildUpdatePayload, initialTab, localDay,
 } from './textPractice.js'
 
 const S = [{ i: 0, en: 'a', cn: '甲', section: '' }, { i: 1, en: 'b', cn: '', section: '' }]
@@ -68,4 +68,10 @@ test('initialTab：已完成默认看向完成面板', () => {
   assert.equal(initialTab({ status: 'completed' }), 'translate')
   assert.equal(initialTab({ status: 'active' }), 'shadow')
   assert.equal(initialTab(null), 'shadow')
+})
+
+test('按本地日期筛选并恢复汉译英模式', () => {
+  assert.equal(localDay('2026-12-31 23:30:00'), localDay('2026-12-31T23:30:00Z'))
+  assert.equal(localDay(new Date(2026, 11, 31, 12).toISOString()), '2026-12-31')
+  assert.equal(initialTab({ status: 'active', lastTab: 'translate' }), 'translate')
 })

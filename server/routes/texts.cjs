@@ -9,7 +9,9 @@
 // 成本约定：保存/补齐各按 50 句一批调用模型，每批最多 2 次尝试；AI 不可用时保存照常成功。
 
 const express = require('express')
-const { getDb, run, get, all } = require('../db.cjs')
+const scenes = require('../services/ai/scenes.cjs')
+const { randomUUID } = require('node:crypto')
+const { getDb, run, get, all, saveDb } = require('../db.cjs')
 const { authMiddleware } = require('../auth.cjs')
 const { splitMarkdown } = require('../lib/textSentences.cjs')
 const {
@@ -47,6 +49,7 @@ function parseSentences(row) {
       i,
       en: String(s.en ?? ''),
       cn: String(s.cn ?? ''),
+      ...(s.note ? { note: s.note } : {}),
       section: String(s.section ?? ''),
     }))
 }
@@ -58,6 +61,7 @@ function serializeDoc(row) {
   return {
     id: row.id,
     title: row.title,
+    scene: row.scene,
     sourceText: row.source_text,
     sentences,
     truncated: Number(row.truncated) === 1,
@@ -73,6 +77,7 @@ function serializeProgress(row) {
   const answers = parseJson(row?.answers_json, [])
   return {
     docId: row.doc_id,
+    lastTab: row.last_tab,
     shadowCursor: row.shadow_cursor,
     translateCursor: row.translate_cursor,
     status: row.status,
@@ -89,6 +94,8 @@ function serializeSummary(docRow, progressRow) {
   return {
     id: docRow.id,
     title: docRow.title,
+    scene: docRow.scene || '手动导入',
+    createdAt: docRow.created_at,
     sentenceCount: sentences.length,
     cnReady: sentences.length > 0 && sentences.every((s) => s.cn),
     truncated: Number(docRow.truncated) === 1,
@@ -238,11 +245,88 @@ router.get('/', authMiddleware, async (req, res) => {
       shadow_json: row.shadow_json,
       answers_json: row.answers_json,
     }))
-    return res.json({ docs, aiConfigured: isConfigured() })
+    return res.json({ docs, aiConfigured: isConfigured(), sceneOptions: scenes.options, draft: draftFor(req.userId) })
   } catch (err) {
     console.error('[texts] 列表失败:', err)
     return res.status(500).json({ error: '服务器内部错误' })
   }
+})
+
+function draftFor(userId) {
+  return parseJson(get('SELECT draft_json FROM text_drafts WHERE user_id=?', [userId])?.draft_json, null)
+}
+
+const generating = new Set()
+router.post('/generate', authMiddleware, async (req, res) => {
+  const config = scenes.settings(req.body)
+  if (!config) return res.status(400).json({ error: '请检查场景与句数，每次最多生成 60 句' })
+  if (!isConfigured()) return res.status(503).json({ error: 'AI 未配置' })
+  const user = req.userId
+  if (generating.has(user)) return res.status(409).json({ error: '正在生成，请稍候' })
+  generating.add(user)
+  try {
+    await getDb()
+    const recent = all('SELECT title,source_text FROM text_docs WHERE user_id=? AND scene IS NOT NULL ORDER BY id DESC LIMIT 20', [user])
+    const previous = draftFor(user)
+    const previousGroups = previous?.groups || []
+    const groups = await scenes.generate(config, [...recent, ...previousGroups].map(g => g.title))
+    const seen = new Set(recent.map(d => d.source_text))
+    for (const group of previousGroups) seen.add(group.sentences.map(s => s.en).join('\n'))
+    if (groups.some(g => seen.has(g.sentences.map(s => s.en).join('\n')))) {
+      return res.status(502).json({ error: '内容与近期练习重复，请换个场景或重试' })
+    }
+    const draft = { id: randomUUID(), config, groups }
+    run('INSERT OR REPLACE INTO text_drafts (user_id,draft_json) VALUES (?,?)', [user, JSON.stringify(draft)])
+    return res.json({ draft })
+  } catch (err) {
+    console.error('[texts] generation failed', err.name)
+    return res.status(502).json({ error: '生成失败或返回的双语句数不符，请重试或减少句数' })
+  } finally {
+    generating.delete(user)
+  }
+})
+
+router.post('/save-scenes', authMiddleware, async (req, res) => {
+  const db = await getDb()
+  const draft = draftFor(req.userId)
+  if (!draft || draft.id !== req.body?.id) return res.status(409).json({ error: '草稿已保存或已更新，请刷新页面' })
+  const { scene, type, count, lines } = draft.config
+  const raw = req.body.groups
+  if (!Array.isArray(raw) || raw.length !== count) return res.status(400).json({ error: '组数不符' })
+  const groups = raw.map(g => scenes.normalizeGroup(g, type === '双人对话'))
+  if (groups.some(g => g?.sentences.length !== lines)) return res.status(400).json({ error: '请填写标题、英文、中文译文和解析' })
+
+  const ids = []
+  db.run('BEGIN')
+  try {
+    for (const { title, sentences } of groups) {
+      db.run('INSERT INTO text_docs (user_id,title,scene,source_text,sentences_json,model) VALUES (?,?,?,?,?,?)',
+        [req.userId, title, scene, sentences.map(s => s.en).join('\n'), JSON.stringify(sentences), AI_MODEL])
+      const id = get('SELECT last_insert_rowid() AS id').id
+      ids.push(id)
+      db.run('INSERT INTO text_progress (user_id,doc_id) VALUES (?,?)', [req.userId, id])
+    }
+    db.run('DELETE FROM text_drafts WHERE user_id=?', [req.userId])
+    db.run('COMMIT')
+  } catch (err) {
+    db.run('ROLLBACK')
+    throw err
+  }
+  saveDb()
+  return res.status(201).json({ ids })
+})
+
+function resetProgress(row) {
+  ensureProgress(row)
+  run("UPDATE text_progress SET last_tab=NULL, shadow_cursor=0, translate_cursor=0, shadow_json='[]', answers_json='[]', status='active', updated_at=datetime('now') WHERE doc_id=?", [row.id])
+}
+
+router.post('/:id/restart', authMiddleware, async (req, res) => {
+  await getDb()
+  const row = requireOwnDoc(req, res, req.params.id)
+  if (!row) return
+  resetProgress(row)
+  return res.sendStatus(204)
 })
 
 // ─── 保存新文本 ─────────────────────────────────────────
@@ -298,6 +382,17 @@ router.put('/:id', authMiddleware, async (req, res) => {
     const row = requireOwnDoc(req, res, req.params.id)
     if (!row) return
 
+    if (row.scene && req.body?.sentences !== undefined) {
+      const original = parseSentences(row)
+      const group = scenes.normalizeGroup(req.body, original[0]?.section === 'A')
+      if (!group || group.sentences.length !== original.length) return res.status(400).json({ error: '请检查标题、英文、中文与解析' })
+      const changed = group.sentences.some((s, i) => s.en !== original[i].en || s.cn !== original[i].cn)
+      run("UPDATE text_docs SET title=?, source_text=?, sentences_json=?, updated_at=datetime('now') WHERE id=?",
+        [group.title, group.sentences.map(s => s.en).join('\n'), JSON.stringify(group.sentences), row.id])
+      if (changed) resetProgress(row)
+      return res.json({ doc: serializeDoc(get('SELECT * FROM text_docs WHERE id=?', [row.id])) })
+    }
+    if (row.scene && req.body?.text !== undefined) return res.status(400).json({ error: '请使用双语编辑' })
     const hasTitle = req.body?.title !== undefined
     const hasText = req.body?.text !== undefined
     if (!hasTitle && !hasText) return res.status(400).json({ error: '没有需要更新的内容' })
@@ -320,11 +415,7 @@ router.put('/:id', authMiddleware, async (req, res) => {
         [titleValue, split.raw, JSON.stringify(split.sentences), split.truncated ? 1 : 0, row.id]
       )
       // 正文变了：进度作废（改名不动进度）
-      ensureProgress(row)
-      run(
-        "UPDATE text_progress SET shadow_cursor=0, translate_cursor=0, shadow_json='[]', answers_json='[]', status='active', updated_at=datetime('now') WHERE doc_id=?",
-        [row.id]
-      )
+      resetProgress(row)
       const fresh = get('SELECT * FROM text_docs WHERE id=?', [row.id])
       translation = (await translateDoc(fresh)).translation
     } else {
@@ -555,6 +646,12 @@ router.put('/:id/progress', authMiddleware, async (req, res) => {
       }
       fields.push(`${column}=?`)
       params.push(value)
+    }
+
+    if (req.body?.lastTab !== undefined) {
+      if (!['shadow', 'translate'].includes(req.body.lastTab)) return res.status(400).json({ error: '练习模式无效' })
+      fields.push('last_tab=?')
+      params.push(req.body.lastTab)
     }
 
     if (req.body?.status !== undefined) {

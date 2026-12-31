@@ -11,3 +11,18 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3001
+      - JWT_SECRET=${JWT_SECRET:-}
+      - AI_BASE_URL=${AI_BASE_URL:-}
+      - AI_API_KEY=${AI_API_KEY:-}
+      - AI_MODEL=${AI_MODEL:-}
+      - SSECP_APP_ID
+      - SSECP_APP_SECRET
+      - SSECP_AUTH_URL
+      - SSECP_WARRANT_TTL
+      - TTS_PROVIDER
+      - EDGE_TTS_VOICE
+      - ALIYUN_NLS_APP_KEY
+      - ALIYUN_ACCESS_KEY_ID
+      - ALIYUN_ACCESS_KEY_SECRET
+      - ALIYUN_NLS_REGION
+      - ALIYUN_NLS_VOICE
